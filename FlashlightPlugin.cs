@@ -19,6 +19,10 @@ namespace BetterFlashlights
         public Texture originalCookie;
         public bool hasSavedDefaults = false;
         public bool wasModifiedByMod = false;
+
+        public bool isLaserByName;
+        public Texture checkedCookie;
+        public bool isLaserCookie;
     }
 
     [BepInPlugin("com.custom.flashlightmodifier", "Better Flashlights", "1.0.1")]
@@ -44,7 +48,16 @@ namespace BetterFlashlights
             "wmx", "baldr", "mawl", "peq", "ngal", "perst", "k-2iks", "xc1", "kr-2", "m600"
         };
 
+        private struct LightVerdict
+        {
+            public int hierarchyHash;
+            public bool isFlashlight;
+        }
+
         private readonly List<CachedFlashlight> cachedTarkovLights = new List<CachedFlashlight>();
+        private readonly Dictionary<int, CachedFlashlight> cachedById = new Dictionary<int, CachedFlashlight>();
+        private Dictionary<int, LightVerdict> lightVerdicts = new Dictionary<int, LightVerdict>();
+        private Dictionary<int, LightVerdict> nextLightVerdicts = new Dictionary<int, LightVerdict>();
         private Camera mainCamCache = null;
 
         private void Awake()
@@ -128,17 +141,39 @@ namespace BetterFlashlights
 
                 if (mainCamCache == null) mainCamCache = Camera.main;
 
-                Light[] allLights = Resources.FindObjectsOfTypeAll<Light>();
+                // Scene objects only. Prefab assets are never active, so the mod never changed them anyway.
+                // Inactive lights stay in: EFT switches a light off by disabling its mode_XXX object.
+                Light[] allLights = FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None);
                 List<CachedFlashlight> newScanList = new List<CachedFlashlight>();
+
+                cachedById.Clear();
+                foreach (CachedFlashlight cached in cachedTarkovLights)
+                {
+                    if (cached != null && cached.lightComponent != null)
+                    {
+                        cachedById[cached.lightComponent.GetInstanceID()] = cached;
+                    }
+                }
 
                 foreach (Light light in allLights)
                 {
                     if (light == null || light.type != LightType.Spot) continue;
 
-                    if (IsTarkovFlashlight(light))
+                    // The name checks only depend on the parent chain, so they run again only for new or moved lights.
+                    int lightId = light.GetInstanceID();
+                    int hierarchyHash = GetHierarchyHash(light.transform);
+                    LightVerdict verdict;
+                    if (!lightVerdicts.TryGetValue(lightId, out verdict) || verdict.hierarchyHash != hierarchyHash)
                     {
-                        CachedFlashlight existing = cachedTarkovLights.Find(c => c.lightComponent == light);
-                        if (existing != null)
+                        verdict.hierarchyHash = hierarchyHash;
+                        verdict.isFlashlight = IsTarkovFlashlight(light);
+                    }
+                    nextLightVerdicts[lightId] = verdict;
+
+                    if (verdict.isFlashlight)
+                    {
+                        CachedFlashlight existing;
+                        if (cachedById.TryGetValue(lightId, out existing))
                         {
                             newScanList.Add(existing);
                         }
@@ -148,7 +183,8 @@ namespace BetterFlashlights
                             CachedFlashlight newLight = new CachedFlashlight
                             {
                                 lightComponent = light,
-                                isPlayerLight = isPlayer
+                                isPlayerLight = isPlayer,
+                                isLaserByName = IsLaserByName(light)
                             };
 
                             newLight.originalColor = light.color;
@@ -162,6 +198,12 @@ namespace BetterFlashlights
                         }
                     }
                 }
+
+                // Verdicts of lights that are gone are dropped with the old dictionary.
+                Dictionary<int, LightVerdict> oldVerdicts = lightVerdicts;
+                lightVerdicts = nextLightVerdicts;
+                nextLightVerdicts = oldVerdicts;
+                nextLightVerdicts.Clear();
 
                 cachedTarkovLights.Clear();
                 cachedTarkovLights.AddRange(newScanList);
@@ -211,9 +253,7 @@ namespace BetterFlashlights
                 Light light = cachedLight.lightComponent;
                 if (light != null)
                 {
-                    // ΦΙΛΤΡΟ GAMEOBJECT: Αν το όνομα περιέχει laser, point ή impact, είναι το light εφέ του laser. Skip!
-                    string lightObjName = light.gameObject.name.ToLower();
-                    if (lightObjName.Contains("laser") || lightObjName.Contains("point") || lightObjName.Contains("impact") || lightObjName.Contains("red_dot"))
+                    if (cachedLight.isLaserByName)
                     {
                         continue;
                     }
@@ -242,12 +282,18 @@ namespace BetterFlashlights
                         }
                         if (light.isActiveAndEnabled)
                         {
-                            if (light.cookie != null && light.cookie != customBeamCookie)
+                            Texture cookie = light.cookie;
+                            if (cookie != null && cookie != customBeamCookie)
                             {
-                                string cookieName = light.cookie.name.ToLower();
-                                if (cookieName.Contains("laser") || cookieName.Contains("dot") ||
-                                cookieName.Contains("point") || cookieName.Contains("ir") ||
-                                cookieName.Contains("red") || cookieName.Contains("green"))
+                                if (!ReferenceEquals(cookie, cachedLight.checkedCookie))
+                                {
+                                    string cookieName = cookie.name.ToLower();
+                                    cachedLight.isLaserCookie = cookieName.Contains("laser") || cookieName.Contains("dot") ||
+                                    cookieName.Contains("point") || cookieName.Contains("ir") ||
+                                    cookieName.Contains("red") || cookieName.Contains("green");
+                                    cachedLight.checkedCookie = cookie;
+                                }
+                                if (cachedLight.isLaserCookie)
                                 {
                                     continue;
                                 }
@@ -285,6 +331,25 @@ namespace BetterFlashlights
                 current = current.parent;
             }
             return false;
+        }
+        private static bool IsLaserByName(Light light)
+        {
+            // ΦΙΛΤΡΟ GAMEOBJECT: Αν το όνομα περιέχει laser, point ή impact, είναι το light εφέ του laser. Skip!
+            string lightObjName = light.gameObject.name.ToLower();
+            return lightObjName.Contains("laser") || lightObjName.Contains("point") || lightObjName.Contains("impact") || lightObjName.Contains("red_dot");
+        }
+        private static int GetHierarchyHash(Transform current)
+        {
+            unchecked
+            {
+                int hash = 17;
+                while (current != null)
+                {
+                    hash = hash * 31 + current.GetInstanceID();
+                    current = current.parent;
+                }
+                return hash;
+            }
         }
         private void ApplyPlayerFlashlightSettings(Light light, float intensityToApply, Color targetColor)
         {
