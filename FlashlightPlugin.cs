@@ -25,7 +25,7 @@ namespace BetterFlashlights
         public bool isLaserCookie;
     }
 
-    [BepInPlugin("com.custom.flashlightmodifier", "Better Flashlights", "1.0.1")]
+    [BepInPlugin("com.custom.flashlightmodifier", "Better Flashlights", "1.0.2")]
     public class FlashlightPlugin : BaseUnityPlugin
     {
         public static FlashlightPlugin Instance;
